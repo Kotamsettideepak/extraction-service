@@ -27,24 +27,53 @@ async def health() -> dict[str, str]:
 async def extract_document(
     file: UploadFile = File(...),
     file_kind: str = Form(...),
+    original_name: str = Form(""),
+    content_type: str = Form(""),
 ) -> ExtractResponse:
     payload = await file.read()
 
     if file_kind != "pdf":
         raise HTTPException(status_code=400, detail=f"unsupported file_kind: {file_kind}")
 
-    return ExtractResponse(elements=extract_pdf_elements(payload))
+    resolved_name = original_name.strip() or file.filename or "unknown.pdf"
+    return ExtractResponse(
+        elements=extract_pdf_elements(
+            payload,
+            filename=resolved_name,
+            content_type=content_type.strip() or "application/pdf",
+        )
+    )
 
 
-def extract_pdf_elements(payload: bytes) -> list[DocumentElement]:
+def extract_pdf_elements(payload: bytes, filename: str, content_type: str) -> list[DocumentElement]:
     reader = PdfReader(io.BytesIO(payload))
     elements: list[DocumentElement] = []
+    page_count = len(reader.pages)
+    title = extract_document_title(reader, filename)
+    metadata_text = (
+        f"Actual uploaded filename: {filename}\n"
+        f"Detected file type: PDF\n"
+        f"Content-Type: {content_type}\n"
+        f"Document title: {title}\n"
+        f"Total pages: {page_count}"
+    )
+    elements.append(DocumentElement(type="heading", content="Document Metadata", page=1))
+    elements.append(DocumentElement(type="paragraph", content=metadata_text, page=1))
 
     for page_index, page in enumerate(reader.pages, start=1):
         raw_text = page.extract_text() or ""
         normalized = normalize_text(raw_text)
         if not normalized:
             continue
+
+        if page_index == 1:
+            elements.append(
+                DocumentElement(
+                    type="paragraph",
+                    content=f"Page 1 overview: {build_page_overview(normalized)}",
+                    page=1,
+                )
+            )
 
         blocks = [block.strip() for block in normalized.split("\n\n") if block.strip()]
         for block in blocks:
@@ -69,6 +98,26 @@ def extract_pdf_elements(payload: bytes) -> list[DocumentElement]:
             )
 
     return elements
+
+
+def extract_document_title(reader: PdfReader, filename: str) -> str:
+    metadata = reader.metadata or {}
+    metadata_title = (metadata.get("/Title") or "").strip()
+    if metadata_title:
+        return metadata_title
+
+    if reader.pages:
+        first_page_text = normalize_text(reader.pages[0].extract_text() or "")
+        first_line = first_page_text.split("\n", 1)[0].strip() if first_page_text else ""
+        if first_line:
+            return first_line[:160]
+
+    return filename
+
+
+def build_page_overview(text: str) -> str:
+    compact = " ".join(text.split())
+    return compact[:280] + ("..." if len(compact) > 280 else "")
 
 
 def normalize_text(text: str) -> str:
