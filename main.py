@@ -31,16 +31,17 @@ async def extract_document(
     content_type: str = Form(""),
 ) -> ExtractResponse:
     payload = await file.read()
+    resolved_name = original_name.strip() or file.filename or "unknown.pdf"
+    resolved_content_type = content_type.strip() or "application/pdf"
 
     if file_kind != "pdf":
         raise HTTPException(status_code=400, detail=f"unsupported file_kind: {file_kind}")
 
-    resolved_name = original_name.strip() or file.filename or "unknown.pdf"
     return ExtractResponse(
         elements=extract_pdf_elements(
             payload,
             filename=resolved_name,
-            content_type=content_type.strip() or "application/pdf",
+            content_type=resolved_content_type,
         )
     )
 
@@ -106,8 +107,6 @@ def extract_pdf_elements(payload: bytes, filename: str, content_type: str) -> li
                 )
 
     return elements
-
-
 def extract_document_title(doc: pymupdf.Document, filename: str) -> str:
     metadata = doc.metadata or {}
     metadata_title = (metadata.get("title") or "").strip()
