@@ -1,7 +1,6 @@
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
-from pypdf import PdfReader
-import io
+import pymupdf
 import re
 
 
@@ -12,6 +11,7 @@ class DocumentElement(BaseModel):
     type: str
     content: str
     page: int
+    indexable: bool = True
 
 
 class ExtractResponse(BaseModel):
@@ -46,68 +46,76 @@ async def extract_document(
 
 
 def extract_pdf_elements(payload: bytes, filename: str, content_type: str) -> list[DocumentElement]:
-    reader = PdfReader(io.BytesIO(payload))
     elements: list[DocumentElement] = []
-    page_count = len(reader.pages)
-    title = extract_document_title(reader, filename)
-    metadata_text = (
-        f"Actual uploaded filename: {filename}\n"
-        f"Detected file type: PDF\n"
-        f"Content-Type: {content_type}\n"
-        f"Document title: {title}\n"
-        f"Total pages: {page_count}"
-    )
-    elements.append(DocumentElement(type="heading", content="Document Metadata", page=1))
-    elements.append(DocumentElement(type="paragraph", content=metadata_text, page=1))
+    with pymupdf.open(stream=payload, filetype="pdf") as doc:
+        page_count = len(doc)
+        title = extract_document_title(doc, filename)
+        metadata_text = (
+            f"Actual uploaded filename: {filename}\n"
+            f"Detected file type: PDF\n"
+            f"Content-Type: {content_type}\n"
+            f"Document title: {title}\n"
+            f"Total pages: {page_count}"
+        )
+        elements.append(DocumentElement(type="heading", content="Document Metadata", page=1))
+        elements.append(DocumentElement(type="paragraph", content=metadata_text, page=1))
 
-    for page_index, page in enumerate(reader.pages, start=1):
-        raw_text = page.extract_text() or ""
-        normalized = normalize_text(raw_text)
-        if not normalized:
-            continue
-
-        if page_index == 1:
-            elements.append(
-                DocumentElement(
-                    type="paragraph",
-                    content=f"Page 1 overview: {build_page_overview(normalized)}",
-                    page=1,
+        for page_index, page in enumerate(doc, start=1):
+            raw_text = page.get_text("text") or ""
+            normalized = normalize_text(raw_text)
+            if not normalized:
+                elements.append(
+                    DocumentElement(
+                        type="paragraph",
+                        content=f"Page {page_index} has no extractable text. OCR fallback can be added here later.",
+                        page=page_index,
+                        indexable=False,
+                    )
                 )
-            )
-
-        blocks = [block.strip() for block in normalized.split("\n\n") if block.strip()]
-        for block in blocks:
-            lines = [line.strip() for line in block.split("\n") if line.strip()]
-            if not lines:
                 continue
 
-            first_line = lines[0]
-            if is_heading(first_line):
-                elements.append(DocumentElement(type="heading", content=first_line, page=page_index))
-                remaining = normalize_text("\n".join(lines[1:]))
-                if remaining:
-                    elements.append(DocumentElement(type="paragraph", content=remaining, page=page_index))
-                continue
-
-            elements.append(
-                DocumentElement(
-                    type="paragraph",
-                    content=normalize_text(block),
-                    page=page_index,
+            if page_index == 1:
+                elements.append(
+                    DocumentElement(
+                        type="paragraph",
+                        content=f"Page 1 overview: {build_page_overview(normalized)}",
+                        page=1,
+                    )
                 )
-            )
+
+            blocks = [block.strip() for block in normalized.split("\n\n") if block.strip()]
+            for block in blocks:
+                lines = [line.strip() for line in block.split("\n") if line.strip()]
+                if not lines:
+                    continue
+
+                first_line = lines[0]
+                if is_heading(first_line):
+                    elements.append(DocumentElement(type="heading", content=first_line, page=page_index))
+                    remaining = normalize_text("\n".join(lines[1:]))
+                    if remaining:
+                        elements.append(DocumentElement(type="paragraph", content=remaining, page=page_index))
+                    continue
+
+                elements.append(
+                    DocumentElement(
+                        type="paragraph",
+                        content=normalize_text(block),
+                        page=page_index,
+                    )
+                )
 
     return elements
 
 
-def extract_document_title(reader: PdfReader, filename: str) -> str:
-    metadata = reader.metadata or {}
-    metadata_title = (metadata.get("/Title") or "").strip()
+def extract_document_title(doc: pymupdf.Document, filename: str) -> str:
+    metadata = doc.metadata or {}
+    metadata_title = (metadata.get("title") or "").strip()
     if metadata_title:
         return metadata_title
 
-    if reader.pages:
-        first_page_text = normalize_text(reader.pages[0].extract_text() or "")
+    if len(doc) > 0:
+        first_page_text = normalize_text(doc[0].get_text("text") or "")
         first_line = first_page_text.split("\n", 1)[0].strip() if first_page_text else ""
         if first_line:
             return first_line[:160]
@@ -124,15 +132,17 @@ def normalize_text(text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    return "\n".join(line.strip() for line in text.split("\n")).strip()
+    return text.strip()
 
 
 def is_heading(line: str) -> bool:
     compact = " ".join(line.split())
     if not compact:
         return False
-    if len(compact) <= 90 and compact == compact.upper():
+    if len(compact) <= 90 and compact.isupper():
         return True
     if len(compact) <= 70 and compact.endswith(":"):
+        return True
+    if len(compact.split()) <= 6:
         return True
     return False
