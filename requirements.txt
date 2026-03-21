@@ -2,3 +2,4 @@ fastapi==0.116.1
 python-multipart==0.0.20
 pymupdf==1.26.3
 uvicorn==0.35.0
+yt-dlp
