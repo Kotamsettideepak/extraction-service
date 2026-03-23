@@ -8,13 +8,17 @@ from pathlib import Path
 from typing import Any
 
 import pymupdf
+from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel
+import uvicorn
 from yt_dlp import YoutubeDL
 
 
 app = FastAPI(title="document-extractor")
 logger = logging.getLogger(__name__)
+
+load_dotenv(dotenv_path=Path(__file__).with_name(".env"), override=False)
 
 
 class YoutubeDownloadAttemptError(Exception):
@@ -179,73 +183,9 @@ def download_youtube_audio(url: str) -> str:
 
 
 def run_youtube_download(url: str, output_template: str, duration_limit: int) -> None:
-    attempt_errors: list[str] = []
-    duration_checked = False
-
-    for attempt_name, options in iter_ytdlp_attempts(output_template):
-        try:
-            logger.info("youtube download attempt=%s url=%s", attempt_name, url)
-            with YoutubeDL(options) as downloader:
-                info = downloader.extract_info(url, download=False)
-                if not duration_checked:
-                    validate_youtube_duration(info, duration_limit)
-                    duration_checked = True
-                downloader.download([url])
-            return
-        except HTTPException:
-            raise
-        except Exception as exc:
-            message = str(exc).strip() or exc.__class__.__name__
-            attempt_errors.append(f"{attempt_name}: {message}")
-            logger.warning("youtube download attempt failed attempt=%s url=%s error=%s", attempt_name, url, message)
-
-    raise YoutubeDownloadAttemptError(attempt_errors)
-
-
-def iter_ytdlp_attempts(output_template: str) -> list[tuple[str, dict[str, Any]]]:
-    attempts: list[tuple[str, dict[str, Any]]] = []
-    player_client_variants: list[tuple[str, list[str] | None]] = [
-        ("default", None),
-        ("android", ["android"]),
-        ("ios", ["ios"]),
-        ("mweb", ["mweb"]),
-    ]
-
-    for cookie_name, cookie_options in resolve_ytdlp_cookie_variants():
-        for player_name, player_clients in player_client_variants:
-            attempt_name = f"{player_name}+{cookie_name}" if cookie_name != "none" else player_name
-            attempts.append(
-                (
-                    attempt_name,
-                    build_ytdlp_options(
-                        output_template,
-                        cookie_options=cookie_options,
-                        player_clients=player_clients,
-                    ),
-                )
-            )
-
-    return attempts
-
-
-def build_ytdlp_options(
-    output_template: str,
-    *,
-    cookie_options: dict[str, Any],
-    player_clients: list[str] | None = None,
-) -> dict[str, Any]:
-    options: dict[str, Any] = {
+    ydl_opts: dict[str, Any] = {
         "format": "bestaudio/best",
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
         "outtmpl": output_template,
-        "extractor_retries": 2,
-        "fragment_retries": 2,
-        "skip_unavailable_fragments": True,
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
-        },
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -255,15 +195,18 @@ def build_ytdlp_options(
         ],
     }
 
-    if player_clients:
-        options["extractor_args"] = {
-            "youtube": {
-                "player_client": player_clients,
-            }
-        }
-
-    options.update(cookie_options)
-    return options
+    logger.info("youtube download url=%s", url)
+    try:
+        with YoutubeDL(ydl_opts) as downloader:
+            info = downloader.extract_info(url, download=False)
+            validate_youtube_duration(info, duration_limit)
+            downloader.download([url])
+    except HTTPException:
+        raise
+    except Exception as exc:
+        message = str(exc).strip() or exc.__class__.__name__
+        logger.warning("youtube download failed url=%s error=%s", url, message)
+        raise YoutubeDownloadAttemptError([message]) from exc
 
 
 def validate_youtube_duration(info: dict[str, Any], duration_limit: int) -> None:
@@ -341,155 +284,35 @@ def get_youtube_max_duration_seconds() -> int:
         return 5400
 
 
-def resolve_ytdlp_cookie_variants() -> list[tuple[str, dict[str, Any]]]:
-    variants: list[tuple[str, dict[str, Any]]] = []
-
-    env_cookie_file = (os.getenv("YTDLP_COOKIE_FILE") or "").strip()
-    if env_cookie_file:
-        if is_netscape_cookie_file(env_cookie_file):
-            variants.append(("cookie-file", {"cookiefile": env_cookie_file}))
-        return variants or [("none", {})]
-
-    default_cookie_file = os.path.join(os.path.dirname(__file__), "cookies.txt")
-    if is_netscape_cookie_file(default_cookie_file):
-        variants.append(("cookie-file", {"cookiefile": default_cookie_file}))
-        return variants
-
-    browsers = resolve_cookie_browser_candidates()
-    for browser in browsers:
-        variants.append((f"browser-{browser}", {"cookiesfrombrowser": (browser,)}))
-
-    variants.append(("none", {}))
-    return dedupe_cookie_variants(variants)
-
-
-def resolve_cookie_browser_candidates() -> list[str]:
-    configured = (os.getenv("YTDLP_COOKIES_FROM_BROWSER") or "").strip().lower()
-    candidates: list[str] = []
-
-    if configured:
-        candidates.append(configured)
-
-    for browser in detect_available_cookie_browsers():
-        candidates.append(browser)
-
-    if not candidates:
-        candidates.extend(["chrome", "edge", "brave"])
-
-    return dedupe_strings(candidates)
-
-
-def detect_available_cookie_browsers() -> list[str]:
-    browser_paths = {
-        "chrome": [
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        ],
-        "edge": [
-            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        ],
-        "brave": [
-            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-            r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
-        ],
-        "firefox": [
-            r"C:\Program Files\Mozilla Firefox\firefox.exe",
-            r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe",
-        ],
-    }
-
-    detected: list[str] = []
-    for browser, paths in browser_paths.items():
-        if any(os.path.exists(path) for path in paths):
-            detected.append(browser)
-
-    return detected
-
-
-def dedupe_cookie_variants(variants: list[tuple[str, dict[str, Any]]]) -> list[tuple[str, dict[str, Any]]]:
-    deduped: list[tuple[str, dict[str, Any]]] = []
-    seen: set[str] = set()
-
-    for name, options in variants:
-        key = f"{name}:{repr(sorted(options.items()))}"
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append((name, options))
-
-    return deduped
-
-
-def dedupe_strings(values: list[str]) -> list[str]:
-    deduped: list[str] = []
-    seen: set[str] = set()
-
-    for value in values:
-        normalized = value.strip().lower()
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(normalized)
-
-    return deduped
-
-
-def is_netscape_cookie_file(path: str) -> bool:
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                return line.startswith("# Netscape HTTP Cookie File")
-    except OSError:
-        return False
-
-    return False
-
 def normalize_youtube_download_error(exc: Exception) -> str:
     if isinstance(exc, YoutubeDownloadAttemptError):
         message = " | ".join(exc.attempt_errors)
     else:
         message = str(exc).strip()
     compact = " ".join(message.split())
-    lower = compact.lower()
-
-    if "sign in to confirm you’re not a bot" in lower or "sign in to confirm you're not a bot" in lower:
-        return (
-            "youtube download failed due to bot verification. "
-            + describe_cookie_configuration()
-        )
-
-    if "cookies-from-browser" in lower or "use --cookies" in lower:
-        return (
-            "youtube download needs browser cookies. "
-            + describe_cookie_configuration()
-        )
-
-    if "could not copy" in lower and "cookie database" in lower:
-        return (
-            "youtube download could not read any available browser cookie database. "
-            "Close the browser completely and try again, switch YTDLP_COOKIES_FROM_BROWSER to a different browser, "
-            "or use YTDLP_COOKIE_FILE with an exported cookies.txt file."
-        )
-
-    if "does not look like a netscape format cookies file" in lower:
-        return (
-            "youtube cookies file is invalid. "
-            "Export a Netscape-format cookies.txt file, or remove the cookie-file setting and use "
-            "YTDLP_COOKIES_FROM_BROWSER=chrome (or edge/brave/firefox)."
-        )
 
     if isinstance(exc, YoutubeDownloadAttemptError):
-        return f"youtube download failed after multiple yt-dlp strategies: {compact}"
+        return f"youtube download failed: {compact}"
 
     return f"youtube download failed: {compact}"
 
 
-def describe_cookie_configuration() -> str:
-    return (
-        "Set YTDLP_COOKIES_FROM_BROWSER=chrome (or edge/brave/firefox), "
-        "or set YTDLP_COOKIE_FILE to an exported cookies.txt file."
-    )
+def get_bind_host() -> str:
+    host = os.getenv("EXTRACTOR_HOST", "").strip()
+    if not host:
+        raise RuntimeError("EXTRACTOR_HOST is required")
+    return host
+
+
+def get_bind_port() -> int:
+    raw_port = os.getenv("EXTRACTOR_PORT", "").strip()
+    if not raw_port:
+        raise RuntimeError("EXTRACTOR_PORT is required")
+    try:
+        return int(raw_port)
+    except ValueError:
+        raise RuntimeError("EXTRACTOR_PORT must be a valid integer") from None
+
+
+if __name__ == "__main__":
+    uvicorn.run("main:app", host=get_bind_host(), port=get_bind_port(), reload=False)
