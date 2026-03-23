@@ -336,9 +336,9 @@ def is_youtube_url(value: str) -> bool:
 
 def get_youtube_max_duration_seconds() -> int:
     try:
-        return int(os.getenv("YOUTUBE_MAX_DURATION_SECONDS", "1800"))
+        return int(os.getenv("YOUTUBE_MAX_DURATION_SECONDS", "5400"))
     except ValueError:
-        return 1800
+        return 5400
 
 
 def resolve_ytdlp_cookie_variants() -> list[tuple[str, dict[str, Any]]]:
