@@ -279,9 +279,9 @@ def is_youtube_url(value: str) -> bool:
 
 def get_youtube_max_duration_seconds() -> int:
     try:
-        return int(os.getenv("YOUTUBE_MAX_DURATION_SECONDS", "5400"))
+        return int(os.getenv("YOUTUBE_MAX_DURATION_SECONDS", "3600"))
     except ValueError:
-        return 5400
+        return 3600
 
 
 def normalize_youtube_download_error(exc: Exception) -> str:
