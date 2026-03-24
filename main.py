@@ -1,31 +1,19 @@
-import glob
 import logging
 import os
 import re
-import shutil
-import tempfile
 from pathlib import Path
-from typing import Any
 
 import pymupdf
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 import uvicorn
-from yt_dlp import YoutubeDL
 
 
 app = FastAPI(title="document-extractor")
 logger = logging.getLogger(__name__)
 
 load_dotenv(dotenv_path=Path(__file__).with_name(".env"), override=False)
-
-
-class YoutubeDownloadAttemptError(Exception):
-    def __init__(self, attempt_errors: list[str]):
-        self.attempt_errors = attempt_errors
-        super().__init__(" | ".join(attempt_errors))
-
 
 class DocumentElement(BaseModel):
     type: str
@@ -68,32 +56,6 @@ async def extract_document(
             content_type=resolved_content_type,
         )
     )
-
-
-@app.post("/download-youtube-audio")
-async def download_youtube_audio_endpoint(
-    url: str = Form(...),
-) -> Response:
-    resolved_url = url.strip()
-    if not resolved_url:
-        raise HTTPException(status_code=400, detail="youtube url is required")
-
-    download_path = ""
-    try:
-        download_path = download_youtube_audio(resolved_url)
-        payload = Path(download_path).read_bytes()
-        filename = Path(download_path).name
-
-        return Response(
-            content=payload,
-            media_type="audio/mpeg",
-            headers={
-                "X-Downloaded-Filename": filename,
-            },
-        )
-    finally:
-        cleanup_downloaded_audio(download_path)
-
 
 def extract_pdf_elements(payload: bytes, filename: str, content_type: str) -> list[DocumentElement]:
     elements: list[DocumentElement] = []
@@ -157,77 +119,6 @@ def extract_pdf_elements(payload: bytes, filename: str, content_type: str) -> li
 
     return elements
 
-
-def download_youtube_audio(url: str) -> str:
-    if not is_youtube_url(url):
-        raise HTTPException(status_code=400, detail="invalid youtube url")
-
-    duration_limit = get_youtube_max_duration_seconds()
-    output_dir = tempfile.mkdtemp(prefix="youtube-audio-")
-    output_template = os.path.join(output_dir, "%(id)s.%(ext)s")
-
-    try:
-        run_youtube_download(url, output_template, duration_limit)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        shutil.rmtree(output_dir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail=normalize_youtube_download_error(exc)) from exc
-
-    downloaded_files = glob.glob(os.path.join(output_dir, "*.mp3"))
-    if not downloaded_files:
-        shutil.rmtree(output_dir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail="youtube audio download did not produce an mp3 file")
-
-    return downloaded_files[0]
-
-
-def run_youtube_download(url: str, output_template: str, duration_limit: int) -> None:
-    ydl_opts: dict[str, Any] = {
-        "format": "bestaudio/best",
-        "outtmpl": output_template,
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ],
-    }
-
-    logger.info("youtube download url=%s", url)
-    try:
-        with YoutubeDL(ydl_opts) as downloader:
-            info = downloader.extract_info(url, download=False)
-            validate_youtube_duration(info, duration_limit)
-            downloader.download([url])
-    except HTTPException:
-        raise
-    except Exception as exc:
-        message = str(exc).strip() or exc.__class__.__name__
-        logger.warning("youtube download failed url=%s error=%s", url, message)
-        raise YoutubeDownloadAttemptError([message]) from exc
-
-
-def validate_youtube_duration(info: dict[str, Any], duration_limit: int) -> None:
-    duration = float(info.get("duration") or 0.0)
-    if duration_limit > 0 and duration > duration_limit:
-        raise HTTPException(
-            status_code=400,
-            detail=f"youtube video is too long; limit is {duration_limit} seconds",
-        )
-
-
-def cleanup_downloaded_audio(download_path: str) -> None:
-    if not download_path:
-        return
-
-    try:
-        shutil.rmtree(str(Path(download_path).parent), ignore_errors=True)
-    except OSError:
-        pass
-
-
 def extract_document_title(doc: pymupdf.Document, filename: str) -> str:
     metadata = doc.metadata or {}
     metadata_title = (metadata.get("title") or "").strip()
@@ -266,36 +157,6 @@ def is_heading(line: str) -> bool:
     if len(compact.split()) <= 6:
         return True
     return False
-
-
-def is_youtube_url(value: str) -> bool:
-    lower = value.strip().lower()
-    return (
-        lower.startswith("https://www.youtube.com/")
-        or lower.startswith("https://youtube.com/")
-        or lower.startswith("https://youtu.be/")
-    )
-
-
-def get_youtube_max_duration_seconds() -> int:
-    try:
-        return int(os.getenv("YOUTUBE_MAX_DURATION_SECONDS", "3600"))
-    except ValueError:
-        return 3600
-
-
-def normalize_youtube_download_error(exc: Exception) -> str:
-    if isinstance(exc, YoutubeDownloadAttemptError):
-        message = " | ".join(exc.attempt_errors)
-    else:
-        message = str(exc).strip()
-    compact = " ".join(message.split())
-
-    if isinstance(exc, YoutubeDownloadAttemptError):
-        return f"youtube download failed: {compact}"
-
-    return f"youtube download failed: {compact}"
-
 
 def get_bind_host() -> str:
     host = os.getenv("EXTRACTOR_HOST", "").strip()
