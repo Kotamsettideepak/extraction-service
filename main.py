@@ -2,6 +2,7 @@ import logging
 import os
 import re
 from pathlib import Path
+from typing import TypedDict
 
 import pymupdf
 from dotenv import load_dotenv
@@ -14,6 +15,23 @@ app = FastAPI(title="document-extractor")
 logger = logging.getLogger(__name__)
 
 load_dotenv(dotenv_path=Path(__file__).with_name(".env"), override=False)
+
+
+class TextBlock(TypedDict):
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    text: str
+    chars: int
+    cx: float
+
+
+class ColumnSpec(TypedDict):
+    left: float
+    right: float
+    chars: int
+
 
 class DocumentElement(BaseModel):
     type: str
@@ -73,7 +91,7 @@ def extract_pdf_elements(payload: bytes, filename: str, content_type: str) -> li
         elements.append(DocumentElement(type="paragraph", content=metadata_text, page=1))
 
         for page_index, page in enumerate(doc, start=1):
-            raw_text = page.get_text("text") or ""
+            raw_text = extract_page_text(page, page_index)
             normalized = normalize_text(raw_text)
             if not normalized:
                 elements.append(
@@ -118,6 +136,130 @@ def extract_pdf_elements(payload: bytes, filename: str, content_type: str) -> li
                 )
 
     return elements
+
+
+def extract_page_text(page: pymupdf.Page, page_index: int) -> str:
+    horizontal_text = page.get_text("text") or ""
+    blocks = get_page_text_blocks(page)
+    if len(blocks) < 6:
+        return horizontal_text
+
+    columns = detect_vertical_columns(blocks, page.rect.width)
+    if not columns:
+        logger.debug("page=%d layout=horizontal reason=uncertain", page_index)
+        return horizontal_text
+
+    vertical_text = build_vertical_column_text(blocks, columns)
+    if not vertical_text:
+        logger.debug("page=%d layout=horizontal reason=empty_vertical_output", page_index)
+        return horizontal_text
+
+    logger.info("page=%d layout=vertical columns=%d", page_index, len(columns))
+    return vertical_text
+
+
+def get_page_text_blocks(page: pymupdf.Page) -> list[TextBlock]:
+    out: list[TextBlock] = []
+    for block in page.get_text("blocks"):
+        if len(block) < 6:
+            continue
+        x0, y0, x1, y1, text, _, block_type = block
+        if int(block_type) != 0:
+            continue
+        clean = normalize_text(text or "")
+        if not clean:
+            continue
+        out.append(
+            {
+                "x0": float(x0),
+                "y0": float(y0),
+                "x1": float(x1),
+                "y1": float(y1),
+                "text": clean,
+                "chars": len(clean),
+                "cx": (float(x0) + float(x1)) / 2.0,
+            }
+        )
+    return out
+
+
+def detect_vertical_columns(blocks: list[TextBlock], page_width: float) -> list[ColumnSpec]:
+    if page_width <= 0 or len(blocks) < 6:
+        return []
+
+    sorted_by_center = sorted(blocks, key=lambda item: item["cx"])
+    total_chars = sum(item["chars"] for item in sorted_by_center)
+    if total_chars < 240:
+        return []
+
+    min_gap = max(36.0, page_width * 0.14)
+    boundaries: list[float] = []
+    for idx in range(len(sorted_by_center) - 1):
+        left_center = sorted_by_center[idx]["cx"]
+        right_center = sorted_by_center[idx + 1]["cx"]
+        gap = right_center - left_center
+        if gap >= min_gap:
+            boundaries.append((left_center + right_center) / 2.0)
+
+    if not boundaries:
+        return []
+
+    segments: list[list[TextBlock]] = [[] for _ in range(len(boundaries) + 1)]
+    for block in sorted_by_center:
+        segment_idx = 0
+        while segment_idx < len(boundaries) and block["cx"] >= boundaries[segment_idx]:
+            segment_idx += 1
+        segments[segment_idx].append(block)
+
+    columns: list[ColumnSpec] = []
+    for seg in segments:
+        if not seg:
+            continue
+        chars = sum(item["chars"] for item in seg)
+        if chars < max(120, int(total_chars * 0.12)):
+            continue
+        left = min(item["x0"] for item in seg)
+        right = max(item["x1"] for item in seg)
+        columns.append({"left": left, "right": right, "chars": chars})
+
+    if len(columns) < 2:
+        return []
+
+    columns.sort(key=lambda item: item["left"])
+    major_chars = sum(item["chars"] for item in columns)
+    if major_chars < int(total_chars * 0.55):
+        return []
+
+    for idx in range(len(columns) - 1):
+        gap = columns[idx + 1]["left"] - columns[idx]["right"]
+        if gap < page_width * 0.06:
+            return []
+
+    if len(columns) > 3:
+        columns = sorted(columns, key=lambda item: item["chars"], reverse=True)[:3]
+        columns.sort(key=lambda item: item["left"])
+
+    return columns
+
+
+def build_vertical_column_text(blocks: list[TextBlock], columns: list[ColumnSpec]) -> str:
+    sections: list[str] = []
+    for index, column in enumerate(columns, start=1):
+        col_blocks = [
+            block
+            for block in blocks
+            if (block["cx"] >= column["left"] and block["cx"] <= column["right"])
+        ]
+        if not col_blocks:
+            continue
+        col_blocks.sort(key=lambda item: (item["y0"], item["x0"]))
+        col_text = normalize_text("\n".join(item["text"] for item in col_blocks))
+        if not col_text:
+            continue
+        sections.append(f"Column {index}:\n{col_text}")
+
+    return "\n\n".join(sections).strip()
+
 
 def extract_document_title(doc: pymupdf.Document, filename: str) -> str:
     metadata = doc.metadata or {}
